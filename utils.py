@@ -6,7 +6,10 @@ factory is the single seam the test-suite uses to mock provider/Worker traffic.
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import html
+import logging
 import os
 import re
 import secrets
@@ -16,6 +19,8 @@ from urllib.parse import urlparse
 
 import httpx
 from cryptography.fernet import Fernet, InvalidToken
+
+log = logging.getLogger("avbypass")
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -127,32 +132,105 @@ def mask_secret(secret: str, keep: int = 4) -> str:
     return f"{secret[:keep]}…{secret[-keep:]}"
 
 
-def _fernet() -> Fernet:
-    key = cfg("SECRET_KEY")
-    if not key:
+def derive_fernet_key(secret: str) -> bytes:
+    """Turn any passphrase into a deterministic Fernet key (sha256 -> urlsafe b64)."""
+    digest = hashlib.sha256(secret.encode("utf-8")).digest()
+    return base64.urlsafe_b64encode(digest)
+
+
+def _secret_value() -> str:
+    return cfg("SECRET_KEY").strip()
+
+
+def _raw_fernet(secret: str) -> Fernet | None:
+    """The key exactly as configured, or None when it is not a Fernet key."""
+    if not secret:
+        return None
+    try:
+        return Fernet(secret.encode())
+    except (ValueError, TypeError):
+        return None
+
+
+_derived_warned = False
+
+
+def _warn_derived_once() -> None:
+    global _derived_warned
+    if _derived_warned:
+        return
+    _derived_warned = True
+    log.warning(
+        "SECRET_KEY is a passphrase; derived a Fernet key with sha256 — "
+        "set a real Fernet key to silence this"
+    )
+
+
+def secret_key_mode() -> str:
+    """'fernet' | 'derived' | 'missing' — never returns or logs the secret itself."""
+    secret = _secret_value()
+    if not secret:
+        return "missing"
+    return "fernet" if _raw_fernet(secret) else "derived"
+
+
+def log_secret_key_status() -> str:
+    """Startup check: one short, secret-free line describing SECRET_KEY."""
+    mode = secret_key_mode()
+    if mode == "missing":
+        log.warning("SECRET_KEY is not set — shortener API keys cannot be encrypted yet")
+    elif mode == "derived":
+        global _derived_warned
+        _derived_warned = True
+        log.warning("SECRET_KEY is a passphrase; derived a Fernet key")
+    else:
+        log.info("SECRET_KEY is a valid Fernet key")
+    return mode
+
+
+def _fernet_for_encrypt() -> Fernet:
+    secret = _secret_value()
+    if not secret:
         raise RuntimeError(
             "SECRET_KEY is not set. Generate one with: "
             "python -c \"from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())\""
         )
-    try:
-        return Fernet(key.encode() if isinstance(key, str) else key)
-    except (ValueError, TypeError) as exc:
-        raise RuntimeError("SECRET_KEY is not a valid Fernet key (32 url-safe base64 bytes)") from exc
+    raw = _raw_fernet(secret)
+    if raw is not None:
+        return raw
+    _warn_derived_once()
+    return Fernet(derive_fernet_key(secret))
+
+
+def _fernet_candidates() -> list[Fernet]:
+    """Every key we may have written with: the raw one (if valid), then the derived one."""
+    secret = _secret_value()
+    if not secret:
+        raise RuntimeError("SECRET_KEY is not set — stored shortener keys cannot be decrypted")
+    candidates: list[Fernet] = []
+    raw = _raw_fernet(secret)
+    if raw is not None:
+        candidates.append(raw)
+    candidates.append(Fernet(derive_fernet_key(secret)))
+    return candidates
 
 
 def encrypt_secret(plaintext: str) -> str:
     """Encrypt a shortener API key for storage (Fernet, authenticated)."""
-    return _fernet().encrypt(plaintext.encode()).decode()
+    return _fernet_for_encrypt().encrypt(plaintext.encode()).decode()
 
 
 def decrypt_secret(ciphertext: str) -> str:
     """Decrypt a stored shortener API key. Raises RuntimeError when unusable."""
-    try:
-        return _fernet().decrypt(ciphertext.encode()).decode()
-    except (InvalidToken, AttributeError, ValueError) as exc:
-        raise RuntimeError(
-            "Stored shortener key cannot be decrypted (SECRET_KEY changed?) — re-add the site"
-        ) from exc
+    last_error: Exception | None = None
+    for fernet in _fernet_candidates():
+        try:
+            return fernet.decrypt(str(ciphertext).encode()).decode()
+        except (InvalidToken, AttributeError, ValueError) as exc:
+            last_error = exc
+    raise RuntimeError(
+        "Stored shortener key cannot be decrypted (SECRET_KEY changed?) — re-add the site"
+    ) from last_error
 
 
 # ---------------------------------------------------------------------------

@@ -23,7 +23,15 @@ import httpx
 
 from utils import normalize_domain
 
-from .base import BaseShortener, ShortenerError
+from .base import (
+    PROBE_FAMILY_ERROR,
+    PROBE_NOT_FAMILY,
+    PROBE_SUCCESS,
+    PROBE_UNREACHABLE,
+    BaseShortener,
+    ProbeResult,
+    ShortenerError,
+)
 
 
 class FamilyShortener(BaseShortener):
@@ -79,6 +87,82 @@ class FamilyShortener(BaseShortener):
             raise self.network_failure(exc) from exc
 
         return self.parse_response(response)
+
+    # ------------------------------------------------------------------
+    # Live probe (the fallback adapter's verification step)
+    # ------------------------------------------------------------------
+    async def probe(self, domain: str, api_key: str, url: str) -> ProbeResult:
+        """Ask the domain's ``/api`` whether it speaks the family format.
+
+        Never raises: every failure mode is classified so the bot can tell
+        "wrong key on a real family API" apart from "not a shortener".
+        """
+        host = normalize_domain(domain)
+        if not host:
+            return ProbeResult(PROBE_NOT_FAMILY, message="That does not look like a domain.")
+
+        params: dict[str, str] = {self.api_param: api_key, self.url_param: url}
+        if self.format_param:
+            params[self.format_param] = "json"
+        params.update(self.extra_params)
+
+        try:
+            async with self._client() as client:
+                response = await client.get(
+                    self.endpoint(host),
+                    params=params,
+                    headers={"Accept": "application/json, text/plain;q=0.9, */*;q=0.5"},
+                )
+        except Exception as exc:  # noqa: BLE001 - classified, never re-raised
+            return ProbeResult(PROBE_UNREACHABLE, detail=type(exc).__name__)
+
+        return self.classify_probe(response)
+
+    def classify_probe(self, response: httpx.Response) -> ProbeResult:
+        body = (response.text or "").strip()
+        if response.status_code != 200:
+            return ProbeResult(
+                PROBE_NOT_FAMILY, detail=f"HTTP {response.status_code}"
+            )
+        if not body:
+            return ProbeResult(PROBE_NOT_FAMILY, detail="empty body")
+
+        try:
+            payload = json.loads(body)
+        except ValueError:
+            return ProbeResult(PROBE_NOT_FAMILY, detail="non-JSON body")
+
+        if not isinstance(payload, dict):
+            return ProbeResult(PROBE_NOT_FAMILY, detail="JSON without an object")
+
+        status = str(payload.get("status") or payload.get("result_status") or "").lower()
+        failed_flag = payload.get("success") is False or payload.get("ok") is False
+        link = self._link_from(payload)
+
+        if link and not failed_flag and status in self.success_words:
+            return ProbeResult(PROBE_SUCCESS, link=link)
+
+        if failed_flag or status in ("error", "failed", "fail", "0", "false"):
+            message = ""
+            for key in self.message_keys:
+                value = payload.get(key)
+                if isinstance(value, str) and value.strip():
+                    message = value.strip()[:220]
+                    break
+            return ProbeResult(
+                PROBE_FAMILY_ERROR,
+                message=message or "The shortener API refused the test request.",
+                detail=body[:300],
+            )
+
+        if status in self.success_words:
+            return ProbeResult(
+                PROBE_FAMILY_ERROR,
+                message="The shortener API reported success but returned no link.",
+                detail=body[:300],
+            )
+
+        return ProbeResult(PROBE_NOT_FAMILY, detail=body[:300])
 
     # ------------------------------------------------------------------
     # Response handling

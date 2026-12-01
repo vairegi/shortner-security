@@ -145,22 +145,38 @@ def sites_list(sites: list[dict]) -> tuple[str, InlineKeyboardMarkup]:
     return "\n".join(lines), kb(rows)
 
 
+def compat_web_url(site: dict) -> str:
+    """The GET (family) URL for a site: the stored POST URL plus ``/compat``."""
+    base = str(site.get("our_web_url") or "").rstrip("/")
+    if base.endswith("/api/shorten"):
+        return base + "/compat"
+    return base
+
+
 def developer_api(site: dict) -> tuple[str, InlineKeyboardMarkup]:
     key = site.get("our_api_key", "")
+    get_url = compat_web_url(site)
+    post_url = site.get("our_web_url", "")
     text = (
         "🧑‍💻 <b>DEVELOPER API</b>\n"
         "🔗 <i>Integrate this site with your system</i>\n"
         f"{SEP}\n\n"
         "┌─ 🌐 <b>SITE NAME</b>\n"
         f"│  {esc(site.get('shortener_name'))} · <code>{esc(site.get('shortener_domain'))}</code>\n"
-        "├─ 🔗 <b>WEB URL</b>\n"
-        f"│  <code>{esc(site.get('our_web_url'))}</code>\n"
+        "├─ 🔗 <b>WEB URL</b> · GET (family)\n"
+        f"│  <code>{esc(get_url)}</code>\n"
         "└─ 🔑 <b>API KEY</b>\n"
         f"   <code>{esc(key)}</code>\n\n"
         f"{SEP}\n"
-        "🔄 <b>METHOD:</b> POST (Recommended)\n"
-        "📥 <b>HEADERS:</b> <code>X-API-Key</code> · <code>Content-Type: application/json</code>\n"
-        "📦 <b>BODY:</b> <code>{\"url\": \"https://example.com\"}</code>\n\n"
+        "🔄 <b>METHOD:</b> GET — works with shortener-script clients\n"
+        "📥 <b>QUERY:</b> <code>api</code> · <code>url</code> · "
+        "<code>format=json|text</code>\n"
+        "📤 <b>SUCCESS:</b> <code>{\"status\":\"success\",\"shortenedUrl\":\"…\"}</code>\n\n"
+        f"{SEP}\n"
+        "🅿️ <b>POST ALTERNATIVE</b> (native JSON API)\n"
+        f"│  <code>{esc(post_url)}</code>\n"
+        "│  <b>HEADERS:</b> <code>X-API-Key</code> · <code>Content-Type: application/json</code>\n"
+        "│  <b>BODY:</b> <code>{\"url\": \"https://example.com\"}</code>\n\n"
         f"{SEP}\n"
         "✅ Send requests to this URL to create protected links.\n"
         "<i>Keep the key private — anyone with it can create links on your account.</i>"
@@ -180,15 +196,18 @@ def docs(site: dict) -> tuple[str, InlineKeyboardMarkup]:
     text = (
         "📖 <b>API DOCS</b>\n"
         f"{SEP}\n\n"
-        "<b>1 · Request a protected link</b>\n"
+        "<b>1 · Request a protected link (GET, family)</b>\n"
+        "<pre>curl '" + esc(compat_web_url(site)) + "?api=" + key
+        + "&url=https%3A%2F%2Fexample.com%2Fpage&format=json'</pre>\n"
+        "<b>2 · Same call with POST (native)</b>\n"
         "<pre>curl -X POST '" + web_url + "' \\\n"
         "  -H 'X-API-Key: " + key + "' \\\n"
         "  -H 'Content-Type: application/json' \\\n"
         "  -d '{\"url\":\"https://example.com/page\"}'</pre>\n"
-        "<b>2 · Success response</b>\n"
+        "<b>3 · Success response</b>\n"
         "<pre>{\"shortened_url\":\"https://protect.example/Ab12Cd34\",\n"
         " \"status\":\"success\"}</pre>\n"
-        "<b>3 · Errors</b>\n"
+        "<b>4 · Errors</b>\n"
         "• <code>401</code> — missing or unknown API key\n"
         "• <code>400</code> — the url is not a valid http(s) link\n"
         "• <code>502</code> — protection layer or shortener is down\n\n"
@@ -449,9 +468,14 @@ def add_domain_prompt() -> tuple[str, InlineKeyboardMarkup]:
     return text, kb([[("✖️ Cancel", "add:cancel")]])
 
 
-def add_key_prompt(domain: str, provider_label: str) -> tuple[str, InlineKeyboardMarkup]:
+def add_key_prompt(domain: str, provider_label: str, generic: bool = False) -> tuple[str, InlineKeyboardMarkup]:
     hint = ""
-    if provider_label.lower() == "liteshort":
+    if generic:
+        hint = (
+            "\n<i>New domain: the key is tested against the standard shortener API "
+            "(<code>GET /api?api=…&amp;url=…&amp;format=json</code>).</i>"
+        )
+    elif provider_label.lower() == "liteshort":
         hint = "\n<i>Liteshort: send <code>username:password</code> if your instance asks for both.</i>"
     text = (
         "🔑 <b>API KEY</b>\n"
@@ -537,6 +561,33 @@ def add_failure(domain: str, provider_label: str, reason: str) -> tuple[str, Inl
         "Fix the key or domain, then try again — or /cancel."
     )
     return text, kb([[("🔁 Try again", "add:retry")], [("✖️ Cancel", "add:cancel")]])
+
+
+def add_verify_failure(domain: str, provider_message: str | None) -> tuple[str, InlineKeyboardMarkup]:
+    """The generic probe could not confirm the domain speaks the family format."""
+    if provider_message:
+        detail = f"✖ {esc(provider_message)}\n"
+    else:
+        detail = (
+            "✖ <b>Could not verify this domain.</b>\n"
+            "Make sure it uses the standard shortener API format "
+            "(<code>GET /api?api=…&amp;url=…&amp;format=json</code>).\n"
+        )
+    text = (
+        "❌ <b>COULD NOT VERIFY THIS DOMAIN</b>\n"
+        f"{SEP}\n\n"
+        f"🌐 <code>{esc(domain)}</code> · 🧩 {esc(PROVIDERS['generic'].label)}\n\n"
+        f"{detail}\n"
+        "💾 <i>Nothing was saved.</i>\n\n"
+        f"{SEP}\n"
+        "Fix the key and retry, or pick a provider yourself."
+    )
+    return text, kb(
+        [
+            [("🔁 Try again", "add:retry"), ("🧩 Choose provider", "add:providers")],
+            [("✖️ Cancel", "add:cancel")],
+        ]
+    )
 
 
 def add_duplicate(domain: str) -> tuple[str, InlineKeyboardMarkup]:

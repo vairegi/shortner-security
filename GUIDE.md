@@ -12,6 +12,18 @@ refuses bypass bots, then handed back as one public `https://<worker-host>/<slug
 Nothing here shares a database, token, Worker or Cloudflare account with any other
 project.
 
+**v2 (2026-12-01) adds, on top of v1:**
+
+1. **Uptime**: a cheap `/health` (GET + HEAD, JSON incl. `db`/`bot`/`uptime_s`), a
+   boot self-test log line, and the UptimeRobot recipe in §4.5.
+2. **AD-FILE-SHARE compatibility**: `GET /api/shorten/compat` plus the
+   `GET /api/shorten` alias in the family format; `POST /api/shorten` unchanged (§6).
+3. **Universal shortener detection**: the `generic` fallback adapter + `probe()` so an
+   unknown domain is verified automatically instead of rejected (§7).
+4. **Log-proven bug fixes**: non-fatal Telegram startup with 60 s retries, a forgiving
+   `SECRET_KEY`, HEAD handlers (no more 405), and a safe `editMessageText` helper
+   (not-modified ignored, over-long text falls back to a fresh message) — §13.
+
 ---
 
 ## 1. How a link is made
@@ -43,6 +55,14 @@ GET /finish2?s=&t= → return binding → 302 to the real destination
 If the Worker is unreachable the API **never** hands out an unprotected link: the call
 is logged as `failed` and returns a 502-shaped error.
 
+Two client shapes run that same pipeline (same grant → provider → protect → log →
+counters):
+
+* `POST /api/shorten` — the native JSON API (`X-API-Key` header).
+* `GET /api/shorten/compat` (and its alias `GET /api/shorten`) — the "shortener
+  script" family format (`?api=…&url=…&format=json|text`) that AD-FILE-SHARE
+  speaks. See §6.
+
 ---
 
 ## 2. Repository layout
@@ -57,7 +77,8 @@ avbypass-bot/
 │   ├── __init__.py       registry, detection, shorten() entry point
 │   ├── base.py           BaseShortener + ShortenerError
 │   ├── family.py         shared “shortener script” GET /api adapter
-│   ├── adapters/         arolinks, mdiskshort, gplinks, atlinks, shortest, liteshort
+│   ├── adapters/         arolinks, mdiskshort, gplinks, atlinks, shortest, liteshort,
+│   │                     generic (fallback, probe-verified only)
 ├── worker_client.py      Worker HTTP client (grant / protect / status / health)
 ├── admin.py              owner-only commands and confirmations
 ├── utils.py              env, escaping, keys, Fernet, URL checks, HTTP factory
@@ -67,8 +88,10 @@ avbypass-bot/
 │   ├── schema.sql        D1 schema (also applied by the Worker itself)
 │   └── test_worker.mjs   real worker.js against node:sqlite (65 assertions)
 ├── tests/test_all.py     43 end-to-end tests (FastAPI + PTB + adapters, mocked I/O)
+├── tests/test_fixes.py   28 tests for v2: compat API, generic probe, health, startup
 ├── requirements.txt
-├── runtime.txt           python-3.11.9
+├── runtime.txt           python-3.11.9 (Render ignores it — see §4.3)
+├── .python-version       3.11.9 (read by Render's native Python buildpack)
 └── GUIDE.md              this file
 ```
 
@@ -166,11 +189,22 @@ trailing slash. `CF_WORKER_SECRET` must equal the Worker's `SHARED_SECRET`.
 ### 4.3 Render
 
 * New → Web Service → this repo.
-* Runtime: Python 3.11 (`runtime.txt` pins `python-3.11.9`).
 * Build: `pip install -r requirements.txt`
 * Start: `uvicorn main:app --host 0.0.0.0 --port $PORT`
 * Health check path: `/health`
-* Add every variable from §5.4.
+* Add every variable from §5.1.
+
+**Pin Python 3.11 explicitly.** The 2026-12-01 deploy log shows Render building with
+`/opt/render/project/python/Python-3.14.10` even though `runtime.txt` said
+`python-3.11.9` — Render's native runtime ignores `runtime.txt` for this service. Set
+the environment variable `PYTHON_VERSION=3.11.9` in the Render dashboard (the
+`.python-version` file in the repo says the same thing), then redeploy and confirm the
+build log prints 3.11.9 before trusting the deploy. PTB 21.11.1 and this code are
+tested on 3.11/3.12 only.
+
+The service still **starts and serves HTTP if Telegram is unreachable**: bot startup is
+retried with backoff and, if it never answers, a background task keeps retrying every
+60 s while `/health` reports `"bot": "error"`. See §13.
 
 ### 4.4 Webhook
 
@@ -190,6 +224,36 @@ curl "https://api.telegram.org/bot$BOT_TOKEN/getWebhookInfo"
 `/webhook` rejects a missing or wrong `X-Telegram-Bot-Api-Secret-Token` with 403 and
 returns `{"ok": true}` immediately; the update is processed in a background task.
 
+### 4.5 Keep it awake (Render free tier)
+
+Render's free web service spins down after ~15 minutes without traffic; the next
+request has to cold-start it. LinkProtect's own log proves the gap: at **13:07:44**
+the process was shut down and at **13:13:43** it was started again — about six minutes
+of downtime. That is the platform, not the code: no in-app timer can wake a sleeping
+instance, and a self-ping loop inside the app would only burn free hours while asleep
+(the process is not running to send it).
+
+What stops the spin-down is one external HTTP monitor:
+
+1. Create the monitor **immediately after the first successful deploy**.
+2. Type: **HTTP(s)**.
+3. URL: `https://<your-service>.onrender.com/health`.
+4. Interval: **5 minutes** (this is the setting that matters — shorter than Render's
+   15-minute idle window).
+5. Timeout: **30 seconds** (a cold start can take most of that).
+6. Expected status: **200**.
+7. Turn on the **down alert** for that monitor so you hear about a real outage.
+
+The same `/health` URL is the deploy health check, so a deploy that cannot reach Mongo
+fails visibly there instead of silently.
+
+`/health` is deliberately cheap: one Mongo `ping` (a real round trip, no aggregation)
+plus a few in-memory counters. `HEAD /health` answers the same status and headers with
+no body, so platform probes that use HEAD no longer get a 405.
+
+Do **not** add a self-ping loop inside the service: it cannot wake its own sleeping
+instance, wastes free instance hours, and hides real outages from the monitor.
+
 ---
 
 ## 5. Environment variables
@@ -207,11 +271,26 @@ returns `{"ok": true}` immediately; the update is processed in a background task
 | `OWNER_ID` | yes | `123456789` | Telegram user id allowed to run `/admin` … |
 | `OUR_WEB_URL` | yes¹ | `https://avbypass.onrender.com` | public URL of this service |
 | `API_KEY_PREFIX` | no | `av_botz_` | prefix for customer keys |
-| `SECRET_KEY` | yes | `…` | Fernet key that encrypts shortener API keys at rest |
+| `SECRET_KEY` | yes | `…` | encrypts shortener API keys at rest — a real Fernet key **or** any passphrase (derived deterministically, see below) |
 | `REQUEST_TIMEOUT_SECONDS` | no | `15` | outbound HTTP timeout |
+| `PYTHON_VERSION` | no | `3.11.9` | pins the runtime — Render ignored `runtime.txt` and ran 3.14 (see §4.3) |
 
 ¹ Required in production. Without them the service still runs (useful for API-only
 testing) but no webhook is registered.
+
+**`SECRET_KEY` accepts a passphrase.** The v1 service crashed every add-flow when
+`SECRET_KEY` was a normal passphrase ("Fernet key must be 32 url-safe base64-encoded
+bytes"). v2 behaves like this:
+
+* A valid Fernet key is used **unchanged** (and rows written with it keep working).
+* Anything else is derived deterministically:
+  `urlsafe_b64encode(sha256(secret.encode()).digest())`. One warning line is logged at
+  startup — `SECRET_KEY is a passphrase; derived a Fernet key` — and the secret itself
+  is never logged.
+* Decryption tries the raw key (when it parses) **and then** the derived key, so a row
+  written by either deploy is readable.
+* An empty `SECRET_KEY` is still an error for encryption: nothing is encrypted with a
+  key everybody knows.
 
 Generate:
 
@@ -289,10 +368,65 @@ Failures:
 Every attempt that reaches the pipeline — success or failure — creates a `call_logs`
 row and increments `total_calls` (`successful_calls` only on success).
 
+### `GET /api/shorten/compat`
+
+The family-format API for "shortener script" clients such as **AD-FILE-SHARE**.
+`GET /api/shorten` with the same query parameters is an **alias**, so a client whose
+stored base URL is `https://<service>/api/shorten` works without being reconfigured.
+`POST /api/shorten` is unchanged.
+
+```bash
+# JSON (default)
+curl "https://<OUR_WEB_URL>/api/shorten/compat?api=av_botz_xxxxxxxx&url=https%3A%2F%2Fexample.com%2Fpage&format=json"
+
+# Text (what AD-FILE-SHARE sends): the bare protected URL, text/plain
+curl "https://<OUR_WEB_URL>/api/shorten/compat?api=av_botz_xxxxxxxx&url=https%3A%2F%2Fexample.com%2Fpage&format=text"
+
+# Same call through the alias a family client may already have saved
+curl "https://<OUR_WEB_URL>/api/shorten?api=av_botz_xxxxxxxx&url=https%3A%2F%2Fexample.com%2Fpage&format=text"
+```
+
+| Case | `format=json` (default) | `format=text` |
+|---|---|---|
+| success | `200 {"status":"success","shortenedUrl":"https://…"}` | `200`, bare URL as `text/plain` |
+| bad/unknown `api` | `200 {"status":"error","message":"Invalid API key"}` | `200`, **empty** body |
+| bad `url` | `200 {"status":"error","message":"Invalid url — …"}` | `200`, empty body |
+| provider down | `200 {"status":"error","message":"<provider reason>"}` | `200`, empty body |
+| worker down | `200 {"status":"error","message":"Protection layer is unavailable…"}` | `200`, empty body |
+
+Application-level failures are **HTTP 200** on purpose: that is what the family
+contract does, and AD-FILE-SHARE treats a non-2xx as a hard failure. Only a genuinely
+unhandled error returns `500`. Any `format` other than `text` gets JSON.
+
+Auth is the `api` query parameter compared against the site's key with
+`hmac.compare_digest`. A missing or unknown key is answered in the family shape and
+logged nowhere (there is no site to attribute it to). Every call that reaches the
+pipeline writes a `call_logs` row and bumps the counters, exactly like POST.
+
+**AD-FILE-SHARE setup** (`/shortenerapi add`), where `<name>` is any label:
+
+```
+/shortenerapi add <name> https://<your-service>.onrender.com/api/shorten/compat av_botz_XXXX
+```
+
+The bot's **Developer API** screen shows this GET URL as the primary `WEB URL` and the
+POST endpoint with its headers/body as the alternative.
+
 ### `GET /health`
 
-`200` with `{"service":"avbypass-bot","status":"ok","database":"connected", "worker_configured":true}`.
-`503` when the Mongo round-trip fails (`"database":"unreachable"`).
+```json
+{"service": "avbypass-bot", "status": "ok", "version": "2.0.0", "uptime_s": 1234,
+ "db": "ok", "bot": "ok", "time": "2026-12-01T14:00:00+00:00",
+ "database": "connected", "worker_configured": true}
+```
+
+* `200` when the Mongo ping succeeds; `503` with `"status": "error"`, `"db": "error"` and
+  `"database": "unreachable"` when it does not.
+* `bot` is `"ok"` (started + webhook registered), `"starting"` (lifespan not finished)
+  or `"error"` (Telegram unreachable — a background task is retrying every 60 s).
+* `database` / `worker_configured` are kept from v1 so existing dashboards keep working.
+* `GET` and `HEAD` both answer; HEAD returns the same status and content type with no
+  body. The first successful evaluation logs `health self-test ok` once.
 
 ### `POST /webhook`
 
@@ -321,6 +455,7 @@ timeouts and unparsable bodies are all handled; nothing is stubbed.
 | ATLinks | `atlinks` | `atglinks.com` | `GET /api` | same | same | same |
 | Shortest | `shortest` | `shortest.io` | `GET /api` | same | family-standard **(assumed)** | family-standard **(assumed)** |
 | Liteshort | `liteshort` | manual only | `POST /` | form `long`, optional `short`, HTTP Basic auth | `{"success":true,"result":…}` | `{"success":false,"message":…}` |
+| **Generic (Family API)** | `generic` | none — **probe only** | `GET /api` | `api`, `url`, `format=json` | `{"status":"success","shortenedUrl":…}` | `{"status":"error","message":…}` |
 
 Observed on 2026-12-01 (live, no invented endpoints):
 
@@ -335,6 +470,29 @@ Observed on 2026-12-01 (live, no invented endpoints):
   form field `long`, JSON only when `Accept: application/json`, Basic auth from
   `admin_username`/`admin_password`. Its API key is therefore `user:password` (a bare key is
   sent with the username `admin`).
+
+### The generic fallback (any family host)
+
+Almost every hosted shortener runs the same script, so an unknown domain is no longer
+rejected. When a user sends a domain that matches **no** named adapter:
+
+1. The bot asks for the API key (no provider menu).
+2. It runs `probe(domain, api_key, test_url)` — `GET https://<domain>/api?api=…&url=…&format=json`
+   with the normal outbound timeout — and classifies the answer:
+
+| Probe result | Meaning | What the user sees |
+|---|---|---|
+| `SUCCESS` | `{"status":"success","shortenedUrl":"…"}` | the site is saved with `provider_id="generic"`, label **Generic (Family API)**, then the normal success screen |
+| `FAMILY_ERROR` | JSON with `status: error/failed` + a `message` — it **is** a family API, the key or params are wrong | “❌ Could not verify this domain.” + the provider's own message + `🔁 Try again` / `🧩 Choose provider` / `✖ Cancel`; nothing is saved |
+| `NOT_FAMILY` | non-JSON, HTML, empty body, 404, Cloudflare challenge, or a JSON shape without the family fields | “❌ Could not verify this domain. Make sure it uses the standard shortener API format.” + the same buttons |
+| `UNREACHABLE` | timeout, DNS failure, TLS error | same as NOT_FAMILY |
+
+`🧩 Choose provider` opens the existing picker as a deliberate override (Liteshort is
+still manual-only there). Detection order is unchanged: every named adapter is checked
+first, and the generic adapter is registered **last** in `shortener/__init__.py` with
+`fallback = True`, so it never appears in the picker and never shadows a named host.
+A saved generic site shortens exactly like any family adapter and shows its label in
+Sites, Statistics, History, Logs and the Developer API screen.
 
 ### Add or replace a provider
 
@@ -426,9 +584,16 @@ db.call_logs.deleteMany({ timestamp: { $lt: new Date(Date.now() - 90*864e5) } })
 * Worker schema: the Worker applies `CREATE TABLE IF NOT EXISTS` plus guarded
   `ALTER TABLE ADD COLUMN` on first request, so an older Worker ignores columns it does
   not know. No destructive migration exists.
-* Secrets: rotating `CF_WORKER_SECRET` requires updating both sides; rotating
-  `SECRET_KEY` makes existing shortener keys unreadable (users must re-add their site) —
-  do not rotate it casually.
+* Secrets: rotating `CF_WORKER_SECRET` requires updating both sides. `SECRET_KEY` may
+  be a Fernet key or a passphrase (v2 derives a key from a passphrase); changing the
+  *value* still makes existing rows unreadable — decryption tries the raw key and the
+  derived key, not old values. Do not rotate it casually. Rolling the code back to v1
+  while `SECRET_KEY` is a passphrase makes the add-flow crash again (that was the v1
+  bug); keep v2 and re-add sites if a key must change.
+* **Free-tier sleep is not fixable in code.** The log shows a 6-minute window
+  (13:07:44 → 13:13:43) where Render had stopped the instance. Only the 5-minute
+  UptimeRobot monitor from §4.5 keeps it warm; during a real platform outage or a
+  deploy, requests fail until Render starts the instance again.
 
 **Kill switch.** Set the Worker's `RETURN_POLICY=strict` to refuse every referer-less
 return, or undeploy the Worker — every `/api/shorten` call then fails closed with 502
@@ -445,7 +610,7 @@ Both suites run from the project root and need no network.
 python3 -m venv /tmp/avvenv
 /tmp/avvenv/bin/pip install python-telegram-bot==21.11.1 fastapi uvicorn motor \
     mongomock-motor pytest httpx cryptography
-/tmp/avvenv/bin/python -m pytest tests/test_all.py -v
+/tmp/avvenv/bin/python -m pytest tests -q          # test_all.py + test_fixes.py
 
 # Worker (Node 22+, real worker.js against node:sqlite)
 node --experimental-sqlite worker/test_worker.mjs
@@ -454,9 +619,20 @@ node --experimental-sqlite worker/test_worker.mjs
 Observed on 2026-12-01 (Python 3.12.3, Node v22.23.3, PTB 21.11.1, fastapi 0.165.0):
 
 ```
-tests/test_all.py ................ 43 passed
-worker/test_worker.mjs            65/65 PASS, 0 FAIL
+python -m pytest tests -q          71 passed (43 test_all.py + 28 test_fixes.py)
+node --experimental-sqlite worker/test_worker.mjs   65/65 PASS, 0 FAIL
 ```
+
+`tests/test_fixes.py` covers: compat success (JSON and bare-URL text), invalid key,
+bad URL, provider down, Worker down, the `GET /api/shorten` alias, POST unchanged,
+format defaulting, counters + `call_logs` rows for compat calls; the generic probe
+success/family-error/NOT_FAMILY/UNREACHABLE paths, named adapters still detected
+first, generic absent from the picker, generic label rendering; SECRET_KEY passphrase
+round-trip, raw-key rows, raw-then-derived decryption, corrupt ciphertext, no secret in
+logs; `/health` GET + HEAD shape, 503 when Mongo is down, uptime growth, the one-time
+self-test line; bot startup retrying through three `TimedOut`s, giving up cleanly, and
+the app still starting when it never succeeds; and the editMessageText helper
+(not-modified ignored, other BadRequest falls back to a fresh message).
 
 Python suite covers: registration, add success/failure/cancel/duplicate, multi-site,
 developer view per site, `/api/shorten` success + 401 + 400 + provider 500 + timeout +
@@ -505,7 +681,21 @@ replay, concurrent redemption (exactly one 302), unknown slug/grant, and status 
   `user:password` (Basic) — instances that disabled auth ignore it.
 * **No real Telegram run**: handlers are exercised with stub updates and a recording bot;
   webhook dispatch is verified against a fake application object, not Telegram's servers.
-  The first real deploy is still the first time real updates are processed.
+  The first real deploy is still the first time real updates are processed. The
+  startup retry is proven against a stub application that raises `TimedOut`; real
+  Telegram cold-start behaviour (and how fast it recovers) is not observed.
+* **The compat endpoint was proven against the real AD-FILE-SHARE client** (its
+  `shortener._shorten_with` was pointed at this ASGI app with mocked provider/Worker
+  traffic): both the `/api/shorten` base it already stored and `/api/shorten/compat`
+  returned the protected URL, a bad key returned `None`, and a 500/error provider
+  returned `None`. No live Telegram, Turnstile, Render or real provider call was made.
+* **No live UptimeRobot monitor.** §4.5 documents the exact settings; whether Render
+  actually keeps the instance warm with a 5-minute ping can only be confirmed after
+  the monitor exists.
+* **The generic probe can be fooled.** A host that answers `200` with a family-looking
+  JSON body is accepted; a real family API that returns HTTP 500 or an HTML
+  interstitial/wall is rejected as NOT_FAMILY. Treat it as a format check, not proof
+  that the site will keep working.
 * **No Cloudflare deploy**: the Worker runs under a Node `node:sqlite` D1 shim in tests.
   Real D1 behaviour (limits, latency, `PRAGMA` availability) is unproven; schema upgrades
   are written defensively but not exercised against production D1.
@@ -521,8 +711,10 @@ replay, concurrent redemption (exactly one 302), unknown slug/grant, and status 
   `TURNSTILE_SITEKEY` missing, `/api/claim` answers `503 turnstile_misconfigured` on
   purpose (it never silently downgrades). `POST /api/status` reports
   `turnstile_misconfigured`.
-* **`SECRET_KEY` is not rotatable in place.** Rotating it orphans stored shortener keys;
-  affected users must re-add their site (the API returns `credential_error`).
+* **`SECRET_KEY` is not rotatable in place.** Rotating the value orphans stored
+  shortener keys; affected users must re-add their site (the API returns
+  `credential_error`). A passphrase is accepted and derived with SHA-256 — convenient,
+  but a real Fernet key is stronger; use one when you can.
 * **One process.** Webhook processing is in-process background tasks; at high update
   volume a queue would be needed.
 
@@ -534,7 +726,8 @@ replay, concurrent redemption (exactly one 302), unknown slug/grant, and status 
 |---|---|
 | `/api/shorten` always 502 `worker_unavailable` | `CF_WORKER_URL`, `CF_WORKER_SECRET` vs the Worker's `SHARED_SECRET`; `GET /api/health` on the Worker |
 | 502 `provider_error` for every call | the site's key was revoked upstream, or the domain is not the provider's API host |
-| Bot silent | `getWebhookInfo` → `last_error_message`; `WEBHOOK_SECRET` must match what startup registered |
+| Bot silent | `GET /health` → `"bot"` (`error` means Telegram was unreachable at boot and the retry task is working on it); `getWebhookInfo` → `last_error_message`; `WEBHOOK_SECRET` must match what startup registered |
+| AD bot logs `HTTP=405` on `/api/shorten` | that was v1; v2 answers `GET /api/shorten` and `GET /api/shorten/compat` |
 | Security screen says “unreachable” | Worker down/redeploying, or `CF_WORKER_URL` wrong |
 | Claim always fails with `captcha_failed` | Turnstile keys mismatched, or the widget domain does not include the Worker host |
 | Visitors stuck after the shortener | the provider must keep the Referer; if it strips it, set `RETURN_NO_REFERER=allow` and keep the dwell floor |
@@ -542,8 +735,24 @@ replay, concurrent redemption (exactly one 302), unknown slug/grant, and status 
 
 ### Boot behaviour
 
-Startup is fail-fast on purpose: the service creates its indexes (including the two
-unique ones) before accepting traffic and exits if MongoDB is unreachable. A Render
+**Mongo is still fail-fast:** the service creates its indexes (including the two unique
+ones) before accepting traffic and exits if MongoDB is unreachable at boot. A Render
 deploy that dies at boot means Atlas was not reachable from Render — fix network access
 and redeploy. This is deliberate: without the unique indexes two sites could share a
 customer API key.
+
+**Telegram is not.** Before v2, one `TimedOut` inside `application.initialize()` in the
+lifespan made uvicorn exit (`Application startup failed. Exiting.`), so the service was
+down and UptimeRobot had nothing to reach. Now:
+
+1. `initialize()` + `start()` are retried 5 times with exponential backoff
+   (1 s → 2 s → 4 s → 8 s → 16 s).
+2. If all attempts fail, the process keeps serving HTTP, `/health` reports
+   `"bot": "error"`, and a background task retries every 60 s. On success it registers
+   the webhook and flips `/health` to `"bot": "ok"`.
+3. A webhook registration failure is logged and retried the same way — it never takes
+   the process down. `/webhook` still answers `{"ok": true}` immediately while the bot
+   is starting.
+
+A bad `SECRET_KEY` can no longer crash a handler either: a passphrase is derived into a
+Fernet key (see §5.1), and the add-flow keeps working.

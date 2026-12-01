@@ -439,16 +439,21 @@ def test_add_flow_asks_for_provider_when_unknown_domain():
         state = await handlers.add_start(make_update(data="add:new"), ctx)
         state = await handlers.add_domain(make_update(text="brand-new-short.xyz"), ctx)
 
-        assert state == handlers.ADD_PROVIDER
+        # v2: an unknown domain is verified by the Generic (Family API) probe, so
+        # the key is asked for first — no provider menu up front.
+        assert state == handlers.ADD_KEY
         text = ctx.bot.sent[-1].text
-        assert "WHICH PROVIDER" in text
-        labels = [
-            button.text
-            for row in ctx.bot.sent[-1].reply_markup.inline_keyboard
-            for button in row
-        ]
+        assert "API KEY" in text
+        assert "Generic (Family API)" in text
+
+        # "Choose provider" is still available as a deliberate override.
+        state = await handlers.add_choose_provider(make_update(data="add:providers"), ctx)
+        assert state == handlers.ADD_PROVIDER
+        screen = ctx.bot.edits[-1] if ctx.bot.edits else ctx.bot.sent[-1]
+        labels = [button.text for row in screen.reply_markup.inline_keyboard for button in row]
         for name in PROVIDER_ORDER:
             assert get_provider(name).label in labels
+        assert "Generic (Family API)" not in labels
 
         # Picking a provider continues the same flow.
         state = await handlers.add_provider(make_update(data="add:provider:mdiskshort"), ctx)

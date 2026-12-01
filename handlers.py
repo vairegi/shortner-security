@@ -21,7 +21,17 @@ from telegram.ext import (
 
 import db
 import ui
-from shortener import PROVIDER_ORDER, ShortenerError, detect_provider, label_for, shorten
+from shortener import (
+    GENERIC,
+    GENERIC_LABEL,
+    PROBE_SUCCESS,
+    PROVIDER_ORDER,
+    ShortenerError,
+    detect_provider,
+    label_for,
+    probe,
+    shorten,
+)
 from utils import (
     cfg,
     clamp_page,
@@ -65,13 +75,30 @@ async def reply(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str, k
     )
 
 
+async def _safe_send(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str, keyboard=None):
+    """Send a fresh screen; a delivery failure is logged, never raised."""
+    try:
+        return await reply(update, context, text, keyboard)
+    except Exception:  # noqa: BLE001 - a screen must never crash a handler
+        log.exception("could not deliver a screen")
+        return None
+
+
+def _is_not_modified(exc: Exception) -> bool:
+    return "message is not modified" in str(exc).lower()
+
+
 async def edit(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str, keyboard=None):
+    """Edit the screen in place, safely.
+
+    * "message is not modified" (a re-tapped identical screen) is ignored.
+    * Any other BadRequest — over-long text included — falls back to sending a
+      fresh message with the same keyboard, so no screen ever dies silently.
+    """
     query = getattr(update, "callback_query", None)
-    if query is None:
-        return await reply(update, context, text, keyboard)
-    message = getattr(query, "message", None)
-    if message is None:
-        return await reply(update, context, text, keyboard)
+    message = getattr(query, "message", None) if query is not None else None
+    if query is None or message is None:
+        return await _safe_send(update, context, text, keyboard)
     try:
         return await context.bot.edit_message_text(
             chat_id=message.chat.id,
@@ -81,8 +108,15 @@ async def edit(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str, ke
             parse_mode="HTML",
             disable_web_page_preview=True,
         )
-    except BadRequest:
-        return await reply(update, context, text, keyboard)
+    except BadRequest as exc:
+        if _is_not_modified(exc):
+            log.info("edit skipped: message is not modified")
+            return None
+        log.warning("edit_message_text failed (%s) — sending a fresh message", exc)
+        return await _safe_send(update, context, text, keyboard)
+    except Exception as exc:  # noqa: BLE001 - network hiccups must not lose the screen
+        log.warning("edit_message_text failed (%s) — sending a fresh message", type(exc).__name__)
+        return await _safe_send(update, context, text, keyboard)
 
 
 async def _ack(update: Update) -> None:
@@ -365,16 +399,19 @@ async def add_domain(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
         if chosen != "auto" and chosen in PROVIDER_ORDER:
             provider = chosen
 
-    if provider:
-        context.user_data["add_provider"] = provider
-        text, keyboard = ui.add_key_prompt(domain, label_for(provider))
+    if provider is None:
+        # Unknown domain: take the key, then run the universal family probe.
+        # No provider menu here — that is the deliberate override later.
+        context.user_data["add_provider"] = GENERIC
+        context.user_data["add_state"] = "key"
+        text, keyboard = ui.add_key_prompt(domain, GENERIC_LABEL, generic=True)
         await reply(update, context, text, keyboard)
         return ADD_KEY
 
-    context.user_data["add_state"] = "provider"
-    text, keyboard = ui.add_provider_prompt(domain)
+    context.user_data["add_provider"] = provider
+    text, keyboard = ui.add_key_prompt(domain, label_for(provider))
     await reply(update, context, text, keyboard)
-    return ADD_PROVIDER
+    return ADD_KEY
 
 
 async def add_key(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
@@ -440,6 +477,9 @@ async def validate_and_save(update: Update, context: ContextTypes.DEFAULT_TYPE, 
     api_key = context.user_data.get("add_key", "")
     provider_label = label_for(provider)
 
+    if provider == GENERIC:
+        return await validate_generic_and_save(update, context, domain, api_key)
+
     await edit(update, context, ui.validating(domain, provider_label))
 
     test_url = random_test_url()
@@ -480,6 +520,61 @@ async def validate_and_save(update: Update, context: ContextTypes.DEFAULT_TYPE, 
     return ConversationHandler.END
 
 
+async def validate_generic_and_save(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, domain: str, api_key: str
+) -> int:
+    """Verify an unknown domain through the universal family probe, then save it."""
+    user_id = user_of(update).id
+    await edit(update, context, ui.validating(domain, GENERIC_LABEL))
+
+    try:
+        outcome = await probe(domain, api_key, random_test_url())
+    except Exception as exc:  # noqa: BLE001 - probe already classifies everything
+        log.exception("generic probe raised: %s", type(exc).__name__)
+        text, keyboard = ui.add_verify_failure(domain, None)
+        await edit(update, context, text, keyboard)
+        return ADD_KEY
+
+    if outcome.status != PROBE_SUCCESS:
+        log.info("generic probe rejected %s: %s", domain, outcome.status)
+        # FAMILY_ERROR -> the provider's own sentence; anything else -> generic hint.
+        text, keyboard = ui.add_verify_failure(domain, outcome.message)
+        await edit(update, context, text, keyboard)
+        return ADD_KEY
+
+    try:
+        site = await db.add_shortener(
+            user_id=user_id,
+            shortener_name=GENERIC_LABEL,
+            shortener_domain=domain,
+            provider_id=GENERIC,
+            shortener_api_key_enc=encrypt_secret(api_key),
+            shortener_api_key_hint=mask_secret(api_key),
+            our_web_url=_web_url(),
+        )
+    except db.AlreadyExists:
+        _clear_add_state(context)
+        text, keyboard = ui.add_duplicate(domain)
+        await edit(update, context, text, keyboard)
+        return ConversationHandler.END
+
+    _clear_add_state(context)
+    text, keyboard = ui.add_success(site)
+    await edit(update, context, text, keyboard)
+    return ConversationHandler.END
+
+
+async def add_choose_provider(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    """Deliberate override: show the named-provider picker instead of the probe."""
+    await _ack(update)
+    domain = context.user_data.get("add_domain", "")
+    context.user_data.pop("add_provider", None)
+    context.user_data["add_state"] = "provider"
+    text, keyboard = ui.add_provider_prompt(domain)
+    await edit(update, context, text, keyboard)
+    return ADD_PROVIDER
+
+
 def _web_url() -> str:
     base = cfg("OUR_WEB_URL", "").rstrip("/")
     if not base:
@@ -501,11 +596,13 @@ def build_conversation() -> ConversationHandler:
             ADD_KEY: [
                 MessageHandler(filters.TEXT & ~filters.COMMAND, add_key),
                 CallbackQueryHandler(add_retry, pattern=r"^add:retry$"),
+                CallbackQueryHandler(add_choose_provider, pattern=r"^add:providers$"),
                 CallbackQueryHandler(add_cancel, pattern=r"^add:cancel$"),
                 CallbackQueryHandler(add_start, pattern=r"^add:new$"),
             ],
             ADD_PROVIDER: [
                 CallbackQueryHandler(add_provider, pattern=r"^add:provider:"),
+                CallbackQueryHandler(add_choose_provider, pattern=r"^add:providers$"),
                 CallbackQueryHandler(add_cancel, pattern=r"^add:cancel$"),
                 CallbackQueryHandler(add_start, pattern=r"^add:new$"),
             ],

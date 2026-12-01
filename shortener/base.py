@@ -7,6 +7,7 @@ message. Nothing here ever logs or returns the API key.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import ClassVar
 
 import httpx
@@ -31,6 +32,31 @@ class ShortenerError(Exception):
         return self.message
 
 
+PROBE_SUCCESS = "success"
+PROBE_FAMILY_ERROR = "family_error"
+PROBE_NOT_FAMILY = "not_family"
+PROBE_UNREACHABLE = "unreachable"
+
+
+@dataclass
+class ProbeResult:
+    """Outcome of a live "is this domain a shortener API?" check.
+
+    ``status`` is one of the four PROBE_* constants. ``message`` carries the
+    provider's own sentence for FAMILY_ERROR and a clean user-facing sentence
+    otherwise; ``detail`` is for the server log only.
+    """
+
+    status: str
+    link: str | None = None
+    message: str | None = None
+    detail: str | None = None
+
+    @property
+    def ok(self) -> bool:
+        return self.status == PROBE_SUCCESS
+
+
 class BaseShortener:
     """Base class for provider adapters.
 
@@ -43,6 +69,9 @@ class BaseShortener:
     label: ClassVar[str] = ""
     hosts: ClassVar[tuple[str, ...]] = ()
     manual_only: ClassVar[bool] = False
+    # A fallback adapter is never offered in the picker and never wins
+    # auto-detection; it is only used through its probe() when nothing else fits.
+    fallback: ClassVar[bool] = False
     docs_url: ClassVar[str] = ""
     assumed: ClassVar[str | None] = None
 
@@ -78,6 +107,10 @@ class BaseShortener:
         return make_http_client()
 
     async def shorten(self, domain: str, api_key: str, url: str) -> str:  # pragma: no cover
+        raise NotImplementedError
+
+    async def probe(self, domain: str, api_key: str, url: str) -> ProbeResult:  # pragma: no cover
+        """Answer whether ``domain`` speaks this adapter's API (never raises)."""
         raise NotImplementedError
 
     # -- shared response error mapping ----------------------------------
