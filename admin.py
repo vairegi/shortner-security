@@ -206,11 +206,12 @@ async def admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         if site is None:
             await edit(update, context, *ui.admin_done("That site was already gone."))
             return
-        await db.delete_shortener(user_id, key)
-        log.info("admin removed site %s for user %s", key[:8], user_id)
+        deleted = await db.delete_shortener(user_id, key)
+        remaining = await db.sites_of_user(user_id)
+        log.info("admin removed site %s for user %s (deleted=%s)", key[:8], user_id, deleted)
         text, keyboard = ui.admin_done(
             f"Removed {site.get('shortener_name')} ({site.get('shortener_domain')}) "
-            f"from user {user_id}."
+            f"from user {user_id}. They now have {remaining} site(s)."
         )
         await edit(update, context, text, keyboard)
         return

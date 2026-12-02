@@ -246,7 +246,7 @@ check("protect rejects an unknown grant", (await call("/api/protect", { method: 
   });
   check("claim from another UA is refused", badUa.status === 403, String(badUa.status));
   const reused = await call(`/finish?t=${new URL(flow.claim.finish_url).searchParams.get("t")}`);
-  check("a used /finish token is refused", reused.status === 200 && (await reused.clone().text()).includes("no longer valid"), String(reused.status));
+  check("a used /finish token is refused (403)", reused.status === 403 && (await reused.clone().text()).includes("no longer valid"), String(reused.status));
 }
 
 /* ------------------------------------------------------------------ */
@@ -293,7 +293,7 @@ async function freshGrantWithDeparture({ refHosts = ["shorte.test"] } = {}) {
     "sec-fetch-mode": "navigate",
     "sec-fetch-dest": "document",
   });
-  check("pasted url (sec-fetch-site: none) is denied", response.status === 200, String(response.status));
+  check("pasted url (sec-fetch-site: none) is denied", response.status === 403, String(response.status));
   const bodyText = await response.text();
   check("denial page never leaks the destination", !bodyText.includes("final.example"), "leak");
 }
@@ -302,14 +302,14 @@ async function freshGrantWithDeparture({ refHosts = ["shorte.test"] } = {}) {
   const g = await freshGrantWithDeparture();
   advance(9000);
   const response = await call(`/finish2?s=${g.slug}&t=${g.token}`);
-  check("headerless return is denied", response.status === 200, String(response.status));
+  check("headerless return is denied", response.status === 403, String(response.status));
 }
 
 {
   const g = await freshGrantWithDeparture();
   advance(9000);
   const response = await finish2(g.slug, g.token, { ...chromeReturn, referer: "android-app://ir.ilmili.telegraph/" });
-  check("app-scheme referer is denied", response.status === 200, String(response.status));
+  check("app-scheme referer is denied", response.status === 403, String(response.status));
   const row = await D1.prepare("SELECT used, deny_count FROM grants WHERE slug = ?").bind(g.slug).first();
   check("app-scheme referer burns the grant immediately", row && row.used === 1, JSON.stringify(row));
 }
@@ -318,7 +318,7 @@ async function freshGrantWithDeparture({ refHosts = ["shorte.test"] } = {}) {
   const g = await freshGrantWithDeparture();
   advance(2500); // under the floor
   const response = await finish2(g.slug, g.token, chromeReturn);
-  check("dwell under the floor is denied", response.status === 200, String(response.status));
+  check("dwell under the floor is denied", response.status === 403, String(response.status));
   const row = await D1.prepare("SELECT used FROM grants WHERE slug = ?").bind(g.slug).first();
   check("dwell failure burns the grant", row && row.used === 1, JSON.stringify(row));
 }
@@ -345,7 +345,7 @@ async function freshGrantWithDeparture({ refHosts = ["shorte.test"] } = {}) {
     "sec-fetch-dest": "document",
   });
   env.RETURN_NO_REFERER = previous;
-  check("referer-less return is denied with RETURN_NO_REFERER=deny", response.status === 200, String(response.status));
+  check("referer-less return is denied with RETURN_NO_REFERER=deny", response.status === 403, String(response.status));
 }
 
 {
@@ -359,7 +359,7 @@ async function freshGrantWithDeparture({ refHosts = ["shorte.test"] } = {}) {
     "sec-fetch-dest": "document",
   });
   env.RETURN_POLICY = previous;
-  check("strict policy refuses every referer-less return", response.status === 200, String(response.status));
+  check("strict policy refuses every referer-less return", response.status === 403, String(response.status));
 }
 
 {
@@ -368,7 +368,7 @@ async function freshGrantWithDeparture({ refHosts = ["shorte.test"] } = {}) {
   check("grant token is HMAC-signed (nonce.expiry.signature)", g.token.split(".").length === 3, g.token);
   const tampered = `${g.token.slice(0, -4)}beef`;
   const response = await finish2(g.slug, tampered, chromeReturn);
-  check("tampered token is denied", response.status === 200, String(response.status));
+  check("tampered token is denied", response.status === 403, String(response.status));
   const row = await D1.prepare("SELECT used FROM grants WHERE slug = ?").bind(g.slug).first();
   check("tampered token burns the grant", row && row.used === 1, JSON.stringify(row));
 }
@@ -382,9 +382,9 @@ async function freshGrantWithDeparture({ refHosts = ["shorte.test"] } = {}) {
   const second = await finish2(g.slug, g.token, unknownHost);
   const afterSecond = await D1.prepare("SELECT used, deny_count FROM grants WHERE slug = ?").bind(g.slug).first();
   const third = await finish2(g.slug, g.token, chromeReturn);
-  check("unknown referer host is a soft deny", first.status === 200 && afterFirst.used === 0 && afterFirst.deny_count === 1, JSON.stringify(afterFirst));
-  check("second soft denial burns the grant (two-strike)", second.status === 200 && afterSecond.used === 1, JSON.stringify(afterSecond));
-  check("a burned grant refuses the legit return afterwards", third.status === 200, String(third.status));
+  check("unknown referer host is a soft deny", first.status === 403 && afterFirst.used === 0 && afterFirst.deny_count === 1, JSON.stringify(afterFirst));
+  check("second soft denial burns the grant (two-strike)", second.status === 403 && afterSecond.used === 1, JSON.stringify(afterSecond));
+  check("a burned grant refuses the legit return afterwards", third.status === 403, String(third.status));
 }
 
 {
@@ -393,7 +393,7 @@ async function freshGrantWithDeparture({ refHosts = ["shorte.test"] } = {}) {
   const first = await finish2(g.slug, g.token, chromeReturn);
   const second = await finish2(g.slug, g.token, chromeReturn);
   check("single-use: first release is a 302", first.status === 302, String(first.status));
-  check("single-use: replaying the same grant is refused", second.status === 200, String(second.status));
+  check("single-use: replaying the same grant is refused", second.status === 403, String(second.status));
 }
 
 {
@@ -408,14 +408,14 @@ async function freshGrantWithDeparture({ refHosts = ["shorte.test"] } = {}) {
 
 {
   const missing = await call("/finish2?s=unknownslugs&t=whateverlongtoken");
-  check("unknown slug -> friendly 404-ish page", missing.status === 200, String(missing.status));
+  check("unknown slug -> friendly denial page (403)", missing.status === 403, String(missing.status));
   const bodyText = await missing.text();
   check("unknown slug page does not leak anything", !bodyText.includes("final.example"), "leak");
 }
 
 {
   const response = await finish2("unknownslugs", "t", chromeReturn);
-  check("unknown grant is logged", response.status === 200, String(response.status));
+  check("unknown grant is logged", response.status === 403, String(response.status));
   const row = await D1.prepare("SELECT COUNT(*) AS n FROM logs WHERE reason = 'unknown_grant'").bind().first();
   check("logs contain unknown_grant rows", row && row.n >= 1, JSON.stringify(row));
 }
@@ -448,6 +448,101 @@ async function freshGrantWithDeparture({ refHosts = ["shorte.test"] } = {}) {
   check("unknown /api/* route -> JSON 404", login.status === 404, String(login.status));
   const expiredLink = await call("/expiredlink");
   check("expired link page renders", expiredLink.status === 404, String(expiredLink.status));
+}
+
+/* ------------------------------------------------------------------ */
+/* 8. v3 — referer-less default, retry link, denial status, favicon   */
+/* ------------------------------------------------------------------ */
+
+const REFERERLESS = {
+  "sec-fetch-site": "cross-site",
+  "sec-fetch-mode": "navigate",
+  "sec-fetch-dest": "document",
+};
+
+{
+  // A fresh deploy has RETURN_NO_REFERER unset. Providers strip the Referer on
+  // the return redirect, so the default MUST let that navigation through.
+  const saved = env.RETURN_NO_REFERER;
+  delete env.RETURN_NO_REFERER;
+  const g = await freshGrantWithDeparture();
+  advance(9000);
+  const response = await finish2(g.slug, g.token, REFERERLESS);
+  env.RETURN_NO_REFERER = saved;
+  check(
+    "v3 default (unset RETURN_NO_REFERER) passes a referer-less return -> 302 final",
+    response.status === 302 && response.headers.get("location") === FINAL_URL,
+    `${response.status} ${response.headers.get("location")}`
+  );
+  const row = await D1.prepare("SELECT reason FROM logs WHERE slug = ? AND kind = 'finish2_ok' ORDER BY id DESC LIMIT 1").bind(g.slug).first();
+  check("v3 default pass reason is refererless_allowed", row && row.reason === "refererless_allowed", JSON.stringify(row));
+  const detail = await D1.prepare("SELECT detail FROM logs WHERE slug = ? AND kind = 'finish2_ok' ORDER BY id DESC LIMIT 1").bind(g.slug).first();
+  check("v3 finish2 detail records the deployed RETURN_NO_REFERER", detail && /return_no_referer=allow/.test(detail.detail || ""), detail ? detail.detail : "no row");
+  check("v3 finish2 detail keeps policy + dwell", detail && /policy=nav_only/.test(detail.detail) && /dwell_min=8000/.test(detail.detail), detail ? detail.detail : "no row");
+}
+
+for (const [value, expected] of [["false", 403], ["0", 403], ["DENY", 403], ["true", 302], ["1", 302], ["ALLOW", 302]]) {
+  const saved = env.RETURN_NO_REFERER;
+  env.RETURN_NO_REFERER = value;
+  const g = await freshGrantWithDeparture();
+  advance(9000);
+  const response = await finish2(g.slug, g.token, REFERERLESS);
+  env.RETURN_NO_REFERER = saved;
+  check(
+    `v3 RETURN_NO_REFERER=${value} parses as the ${expected === 302 ? "allow" : "deny"} branch -> ${expected}`,
+    response.status === expected,
+    String(response.status)
+  );
+}
+
+{
+  // The dwell floor still applies to the referer-less default.
+  const saved = env.RETURN_NO_REFERER;
+  delete env.RETURN_NO_REFERER;
+  const g = await freshGrantWithDeparture();
+  advance(2500);
+  const response = await finish2(g.slug, g.token, REFERERLESS);
+  env.RETURN_NO_REFERER = saved;
+  check("v3 referer-less before the dwell floor -> 403", response.status === 403, String(response.status));
+  const row = await D1.prepare("SELECT reason FROM logs WHERE slug = ? AND kind = 'finish2_denied' ORDER BY id DESC LIMIT 1").bind(g.slug).first();
+  check("v3 short dwell is logged as dwell_too_short", row && row.reason === "dwell_too_short", JSON.stringify(row));
+}
+
+{
+  // Retry button must point at the PUBLIC slug, never the grant slug.
+  const saved = env.RETURN_NO_REFERER;
+  env.RETURN_NO_REFERER = "deny";
+  const g = await freshGrantWithDeparture();
+  advance(9000);
+  const response = await finish2(g.slug, g.token, REFERERLESS);
+  env.RETURN_NO_REFERER = saved;
+  const bodyText = await response.text();
+  const href = (bodyText.match(/href="([^"]+)">Try again/) || [])[1] || "";
+  check("v3 retry page anchors on the public landing slug", href === `/${g.protect.slug}`, `href=${href} grant=${g.slug} public=${g.protect.slug}`);
+  check("v3 retry page never links the grant slug", !href.includes(g.slug), href);
+  const retry = await call(href);
+  const retryText = await retry.text();
+  check("v3 retry target is a 200 landing, not a 404", retry.status === 200 && retryText.includes("Checking your browser"), `${retry.status}`);
+}
+
+{
+  const notFound = await call("/nosuchlink");
+  check("v3 'Link not found' stays 404", notFound.status === 404, String(notFound.status));
+  await D1.prepare(
+    "INSERT INTO links (slug, destination, grant_slug, created_at, expires_at, hits, active) VALUES (?, ?, ?, ?, ?, 0, 1)"
+  )
+    .bind("expired01", "https://x.test/late", "grant-expired-01", Date.now() - 10000, Date.now() - 5000)
+    .run();
+  const expired = await call("/expired01");
+  check("v3 'Link expired' stays 410", expired.status === 410, String(expired.status));
+  const home = await call("/");
+  check("v3 neutral host page stays 200", home.status === 200, String(home.status));
+}
+
+{
+  const favicon = await call("/favicon.ico");
+  const faviconBody = await favicon.text();
+  check("v3 /favicon.ico -> 204 with no body", favicon.status === 204 && faviconBody === "", `${favicon.status} body=${faviconBody.length}`);
 }
 
 /* ------------------------------------------------------------------ */

@@ -230,6 +230,12 @@ async def delete_shortener(user_id: int, our_api_key: str) -> bool:
     return bool(getattr(result, "deleted_count", 0))
 
 
+async def delete_shortener_by_id(user_id: int, site_id) -> bool:
+    """Delete one site by its document _id AND user_id (never by key alone)."""
+    result = await col(SHORTENERS).delete_one({"_id": site_id, "user_id": int(user_id)})
+    return bool(getattr(result, "deleted_count", 0))
+
+
 async def delete_user_shorteners(user_id: int) -> int:
     result = await col(SHORTENERS).delete_many({"user_id": int(user_id)})
     return int(getattr(result, "deleted_count", 0))

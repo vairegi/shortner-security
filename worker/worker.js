@@ -17,15 +17,19 @@
  *   not a navigation                 hard deny + burn
  *   dwell < MIN_DWELL_SECONDS        hard deny + burn   (client-independent clock)
  *   approved https referer           pass
- *   referer-less                     pass only with cross-site/same-site + navigate/
- *                                    document + dwell + RETURN_NO_REFERER=allow
+ *   referer-less                     pass with cross-site/same-site + navigate/
+ *                                    document + dwell when RETURN_NO_REFERER is not
+ *                                    set to deny (DEFAULT: allow — shortener
+ *                                    providers strip the Referer on the return
+ *                                    redirect; set RETURN_NO_REFERER=deny for the
+ *                                    strictest policy)
  *                                    (legacy also reads ALLOW_EMPTY_REFERER, but it is
  *                                    never a pass on its own)
  *   fully header-less                always deny, in every policy
  *   a soft denial costs a strike; two strikes burn the grant.
  */
 
-const VERSION = "1.0.0";
+const VERSION = "1.1.0";
 const ALPHABET = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
 const TURNSTILE_VERIFY = "https://challenges.cloudflare.com/turnstile/v0/siteverify";
 
@@ -127,6 +131,22 @@ function boolEnv(env, name, fallback) {
   return raw === "true" || raw === "1" || raw === "yes" || raw === "allow";
 }
 
+/**
+ * Three-way switch: `allow`/`true`/`1`/`yes`/`on` -> true, `deny`/`false`/`0`/
+ * `no`/`off` -> false (case-insensitive), anything unset or unrecognised ->
+ * the fallback. RETURN_NO_REFERER defaults to ALLOW because shortener
+ * providers strip the Referer from the return redirect.
+ */
+function switchEnv(env, name, fallback) {
+  const raw = String((env && env[name]) === undefined || (env && env[name]) === null ? "" : env[name])
+    .trim()
+    .toLowerCase();
+  if (!raw) return fallback;
+  if (["allow", "true", "1", "yes", "on"].includes(raw)) return true;
+  if (["deny", "false", "0", "no", "off"].includes(raw)) return false;
+  return fallback;
+}
+
 function config(env) {
   const policy = String((env && env.RETURN_POLICY) || "nav_only").trim().toLowerCase();
   return {
@@ -136,7 +156,7 @@ function config(env) {
     tokenTtlMs: Math.max(10, intEnv(env, "TOKEN_TTL_SECONDS", 90)) * 1000,
     grantTtlMs: Math.max(1, intEnv(env, "GRANT_TTL_MINUTES", 60)) * 60 * 1000,
     sessionTtlMs: 2 * 60 * 60 * 1000,
-    returnNoReferer: boolEnv(env, "RETURN_NO_REFERER", false),
+    returnNoReferer: switchEnv(env, "RETURN_NO_REFERER", true),
     allowEmptyReferer: boolEnv(env, "ALLOW_EMPTY_REFERER", false),
     turnstileOn: Boolean(env && env.TURNSTILE_SITEKEY && env.TURNSTILE_SECRET),
   };
@@ -636,12 +656,44 @@ function noticePage(title, body, { retryHref = "", status = 200 } = {}) {
   );
 }
 
-function retryPage(slug, reason) {
+/**
+ * Resolve the PUBLIC landing slug for the "Try again" button.
+ *
+ * /finish2 only knows the GRANT slug, but landing routes live in links.slug —
+ * linking the grant slug made every retry a 404 (cflog 13:53:53). A slug that
+ * is already public (/finish denials) is kept as-is. No row -> no button.
+ */
+async function retrySlug(env, slug) {
+  const value = String(slug || "").trim();
+  if (!value) return "";
+  try {
+    const byGrant = await env.DB.prepare(
+      "SELECT slug FROM links WHERE grant_slug = ? AND active = 1 ORDER BY created_at DESC LIMIT 1"
+    )
+      .bind(value)
+      .first();
+    if (byGrant && byGrant.slug) return String(byGrant.slug);
+    const direct = await env.DB.prepare("SELECT slug FROM links WHERE slug = ? AND active = 1")
+      .bind(value)
+      .first();
+    if (direct && direct.slug) return String(direct.slug);
+  } catch (error) {
+    console.log("retry_slug_failed", error && error.message);
+  }
+  return "";
+}
+
+/** Denial page. 403 by default so the edge log shows the failure (was 200). */
+async function retryPage(env, slug, reason, status = 403) {
   const technical = String(reason || "");
   const body = technical.includes("expired") || technical === "replay"
     ? "This link is no longer valid. Ask the person who shared it for a new one."
     : "This step needs a fresh start. Go back to the page that shared the link and open it again.";
-  return noticePage("Link needs one more step", body, { retryHref: slug ? `/${encodeURIComponent(slug)}` : "" });
+  const publicSlug = await retrySlug(env, slug);
+  return noticePage("Link needs one more step", body, {
+    retryHref: publicSlug ? `/${encodeURIComponent(publicSlug)}` : "",
+    status,
+  });
 }
 
 /* ------------------------------------------------------------------ */
@@ -748,17 +800,17 @@ async function finish(request, env, url) {
   await ensureSchema(env);
   const token = String(url.searchParams.get("t") || "").trim();
   const meta = requestMeta(request);
-  if (!token) return retryPage("", "unknown_token");
+  if (!token) return await retryPage(env, "", "unknown_token");
 
   const claim = await env.DB.prepare("SELECT * FROM claims WHERE token = ?").bind(token).first();
-  if (!claim) return retryPage("", "unknown_token");
+  if (!claim) return await retryPage(env, "", "unknown_token");
   if (claim.used_at) {
     await logEvent(env, { slug: claim.slug, kind: "finish_denied", reason: "claim_reused", meta });
-    return retryPage(claim.slug, "replay");
+    return await retryPage(env, claim.slug, "replay");
   }
   if (Date.now() > claim.expires_at) {
     await logEvent(env, { slug: claim.slug, kind: "finish_denied", reason: "claim_expired", meta });
-    return retryPage(claim.slug, "expired");
+    return await retryPage(env, claim.slug, "expired");
   }
 
   const now = Date.now();
@@ -770,11 +822,11 @@ async function finish(request, env, url) {
   const changed = changesOf(redeem);
   if (!changed) {
     await logEvent(env, { slug: claim.slug, kind: "finish_denied", reason: "claim_race", meta });
-    return retryPage(claim.slug, "replay");
+    return await retryPage(env, claim.slug, "replay");
   }
 
   const link = await env.DB.prepare("SELECT * FROM links WHERE slug = ? AND active = 1").bind(claim.slug).first();
-  if (!link) return retryPage(claim.slug, "expired");
+  if (!link) return await retryPage(env, claim.slug, "expired");
 
   await env.DB.prepare("UPDATE grants SET departed_at = ? WHERE slug = ? AND departed_at IS NULL")
     .bind(now, claim.grant_slug)
@@ -797,28 +849,28 @@ async function finish2(request, env, url) {
 
   if (!slug || !token) {
     await logEvent(env, { slug: slug || null, kind: "finish2_denied", reason: "missing_params", meta });
-    return retryPage(slug, "unknown_grant");
+    return await retryPage(env, slug, "unknown_grant");
   }
 
   const grant = await env.DB.prepare("SELECT * FROM grants WHERE slug = ?").bind(slug).first();
   if (!grant) {
     await logEvent(env, { slug, kind: "finish2_denied", reason: "unknown_grant", meta });
-    return retryPage(slug, "unknown_grant");
+    return await retryPage(env, slug, "unknown_grant");
   }
 
   if (!(await verifyGrantToken(env, grant, token))) {
     await logEvent(env, { slug, kind: "finish2_denied", reason: "token_mismatch", meta, detail: "hard" });
     await strikeGrant(env, slug, true);
-    return retryPage(slug, "replay");
+    return await retryPage(env, slug, "replay");
   }
 
   if (grant.used) {
     await logEvent(env, { slug, kind: "finish2_denied", reason: "replay", meta });
-    return retryPage(slug, "replay");
+    return await retryPage(env, slug, "replay");
   }
   if (now > grant.expires_at) {
     await logEvent(env, { slug, kind: "finish2_denied", reason: "grant_expired", meta });
-    return retryPage(slug, "expired");
+    return await retryPage(env, slug, "expired");
   }
 
   let allowed = [];
@@ -842,12 +894,12 @@ async function finish2(request, env, url) {
     dest: verdict.dest,
     ref_host: verdict.refHost,
     meta,
-    detail: `policy=${cfg.policy} dwell_min=${cfg.minDwellMs} deny_count=${grant.deny_count || 0}`,
+    detail: `policy=${cfg.policy} return_no_referer=${cfg.returnNoReferer ? "allow" : "deny"} dwell_min=${cfg.minDwellMs} deny_count=${grant.deny_count || 0}`,
   });
 
   if (!verdict.pass) {
     await strikeGrant(env, slug, verdict.hard);
-    return retryPage(slug, verdict.hard ? "replay" : "soft");
+    return await retryPage(env, slug, verdict.hard ? "replay" : "soft");
   }
 
   // Single-use redemption must be atomic: exactly one attempt wins.
@@ -860,7 +912,7 @@ async function finish2(request, env, url) {
 
   if (!changesOf(redeemed)) {
     await logEvent(env, { slug, kind: "finish2_denied", reason: "concurrent_replay", meta });
-    return retryPage(slug, "replay");
+    return await retryPage(env, slug, "replay");
   }
 
   await env.DB.prepare("UPDATE links SET hits = hits + 1 WHERE grant_slug = ?").bind(slug).run();
@@ -1040,6 +1092,9 @@ export default {
       if (path === "/api/protect") return await apiProtect(request, env);
       if (path === "/api/status") return await apiStatus(request, env);
       if (path === "/api/claim") return await apiClaim(request, env);
+      if (path === "/favicon.ico") {
+        return new Response(null, { status: 204, headers: { "cache-control": "public, max-age=86400" } });
+      }
       if (path === "/finish") return await finish(request, env, url);
       if (path === "/finish2") return await finish2(request, env, url);
       if (path === "/" || path === "") {

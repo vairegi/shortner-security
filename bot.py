@@ -59,6 +59,7 @@ def register_handlers(application: Application) -> None:
     application.add_handler(CallbackQueryHandler(handlers.history_callback, pattern=r"^h:"))
     application.add_handler(CallbackQueryHandler(handlers.logs_callback, pattern=r"^l:"))
     application.add_handler(CallbackQueryHandler(handlers.settings_callback, pattern=r"^set:"))
+    application.add_handler(CallbackQueryHandler(handlers.remove_callback, pattern=r"^r:"))
 
     admin.register(application)
 

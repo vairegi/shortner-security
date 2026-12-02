@@ -554,7 +554,7 @@ def test_developer_api_view_shows_the_right_credentials_per_site():
                 for row in ctx.bot.edits[-1].reply_markup.inline_keyboard
                 for button in row
             ]
-            assert buttons == ["📊 Usage", "📖 Docs", "⬅️ Back"]
+            assert buttons == ["📊 Usage", "📖 Docs", "🗑️ Remove Site", "⬅️ Back"]
 
     run(scenario)
 

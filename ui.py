@@ -109,7 +109,8 @@ HELP_TEXT = (
 # ---------------------------------------------------------------------------
 
 
-def sites_list(sites: list[dict]) -> tuple[str, InlineKeyboardMarkup]:
+def sites_list(sites: list[dict], notice: str = "") -> tuple[str, InlineKeyboardMarkup]:
+    """Sites screen. ``notice`` is the one-line result of the last action."""
     if not sites:
         text = (
             "🌐 <b>YOUR SITES</b>\n"
@@ -121,10 +122,12 @@ def sites_list(sites: list[dict]) -> tuple[str, InlineKeyboardMarkup]:
         )
         return text, kb([[("➕ Add Shortener", "add:new")], [("🏠 Back to Dashboard", "m:home")]])
 
+    headline = f"<i>{len(sites)} shortener{'s' if len(sites) != 1 else ''} connected</i>"
     lines = [
         "🌐 <b>YOUR SITES</b>\n",
         SEP,
-        f"\n<i>{len(sites)} shortener{'s' if len(sites) != 1 else ''} connected</i>\n",
+        (f"\n{esc(notice)}\n" if notice else ""),
+        f"\n{headline}\n",
     ]
     for index, site in enumerate(sites, start=1):
         total = int(site.get("total_calls", 0) or 0)
@@ -184,10 +187,33 @@ def developer_api(site: dict) -> tuple[str, InlineKeyboardMarkup]:
     keyboard = kb(
         [
             [("📊 Usage", f"s:usage:{key}"), ("📖 Docs", f"s:docs:{key}")],
-            [("⬅️ Back", "m:sites")],
+            [("🗑️ Remove Site", f"rm:ask:{key}"), ("⬅️ Back", "m:sites")],
         ]
     )
     return text, keyboard
+
+
+def remove_site_confirm(site: dict) -> tuple[str, InlineKeyboardMarkup]:
+    """Confirmation screen for removing one site (the key dies on confirm)."""
+    key = str(site.get("our_api_key", ""))
+    # The key that dies is OUR key (av_botz_…), so that is the one we mask.
+    hint = f"{key[:8]}…{key[-4:]}" if len(key) > 12 else "•" * 8
+    label = esc(site.get("shortener_name"))
+    domain = esc(site.get("shortener_domain"))
+    text = (
+        f"⚠️ <b>Remove {label} ({domain})?</b>\n"
+        f"{SEP}\n\n"
+        f"🔑 <code>{esc(hint)}</code>\n\n"
+        "Its API key stops working immediately, and calls already logged stay in\n"
+        "your history.\n"
+        "<b>This cannot be undone.</b>"
+    )
+    return text, kb(
+        [
+            [("✅ Yes, remove", f"rm:yes:{key}")],
+            [("❌ Cancel", f"s:open:{key}")],
+        ]
+    )
 
 
 def docs(site: dict) -> tuple[str, InlineKeyboardMarkup]:

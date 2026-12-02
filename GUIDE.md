@@ -24,6 +24,19 @@ project.
    `SECRET_KEY`, HEAD handlers (no more 405), and a safe `editMessageText` helper
    (not-modified ignored, over-long text falls back to a fresh message) — §13.
 
+**v3 (2026-12-02) fixes the “Link needs one more step” dead end and adds Remove Site:**
+
+1. **Referer-less returns pass by default.** Shortener providers strip the `Referer` on
+   the return redirect, so `RETURN_NO_REFERER` now defaults to **allow**; `deny` stays
+   available as the strictest opt-out (§8.1). **The Worker must be redeployed.**
+2. **The retry button works.** It now resolves the public landing slug from the grant —
+   it used to link the grant slug and 404 on every tap.
+3. **Denials answer 403** (was 200), so the Cloudflare log shows a failure instead of a
+   success; `/favicon.ico` answers 204 instead of 404.
+4. **Remove Site** in the bot: 🗑️ on the Developer API screen, a confirm screen that
+   names the key, and a delete scoped to `(user_id, our_api_key)` — the key 401s
+   immediately (§9.1).
+
 ---
 
 ## 1. How a link is made
@@ -86,9 +99,10 @@ avbypass-bot/
 ├── worker/
 │   ├── worker.js         Cloudflare Worker (D1, Turnstile, return binding)
 │   ├── schema.sql        D1 schema (also applied by the Worker itself)
-│   └── test_worker.mjs   real worker.js against node:sqlite (65 assertions)
+│   └── test_worker.mjs   real worker.js against node:sqlite (84 assertions)
 ├── tests/test_all.py     43 end-to-end tests (FastAPI + PTB + adapters, mocked I/O)
 ├── tests/test_fixes.py   28 tests for v2: compat API, generic probe, health, startup
+├── tests/test_remove_site.py  15 tests for v3: Remove Site UI, delete scope, key 401
 ├── requirements.txt
 ├── runtime.txt           python-3.11.9 (Render ignores it — see §4.3)
 ├── .python-version       3.11.9 (read by Render's native Python buildpack)
@@ -172,7 +186,7 @@ Plain vars (`[vars]` in wrangler.toml or the dashboard):
 WORKER_HOSTNAME     = "avbypass-worker.<you>.workers.dev"
 MIN_DWELL_SECONDS   = "8"
 RETURN_POLICY       = "nav_only"
-RETURN_NO_REFERER   = "allow"
+RETURN_NO_REFERER   = "allow"   # allow | deny (default when unset: allow)
 ALLOW_EMPTY_REFERER = "false"
 GRANT_TTL_MINUTES   = "60"
 LANDING_WAIT_SECONDS= "15"
@@ -320,7 +334,7 @@ openssl rand -hex 32
 | `TURNSTILE_SECRET` | yes | — | Turnstile secret; **set both or neither** (see §12) |
 | `MIN_DWELL_SECONDS` | no | `8` | minimum dwell between `/finish` and `/finish2` |
 | `RETURN_POLICY` | no | `nav_only` | `legacy` \| `nav_only` \| `strict` |
-| `RETURN_NO_REFERER` | no | `deny` | `allow` lets a referer-less navigation pass (nav_only) |
+| `RETURN_NO_REFERER` | no | `allow` | `allow`/`true`/`1` lets a referer-less navigation pass; `deny`/`false`/`0` refuses it (nav_only). Unset = **allow** — providers strip the Referer (§8.1) |
 | `ALLOW_EMPTY_REFERER` | no | `false` | legacy-only compatibility; never a pass on its own |
 | `GRANT_TTL_MINUTES` | no | `60` | lifetime of a grant |
 | `LANDING_WAIT_SECONDS` | no | `15` | countdown on the landing page |
@@ -541,7 +555,7 @@ Return binding is an **ordered** table; the first matching rule decides:
 | 4 | dwell < `MIN_DWELL_SECONDS` (clock measured from our own `/finish` record) | **hard deny** + burn |
 | 5 | https Referer whose host is in `ref_hosts` | **pass** |
 | 6 | https Referer with an unknown host | soft deny (logged for observation) |
-| 7 | no Referer, `cross-site`/`same-site` + navigate/document + dwell | pass only with `RETURN_NO_REFERER=allow` (nav_only) |
+| 7 | no Referer, `cross-site`/`same-site` + navigate/document + dwell | **pass** (default); `RETURN_NO_REFERER=deny` turns this into a soft deny (nav_only) |
 | 8 | no Referer under `strict` | soft deny |
 | 9 | no Referer under `legacy` | pass; `ALLOW_EMPTY_REFERER` widens accepted `Sec-Fetch-Site` values but never allows a header-less request |
 
@@ -554,6 +568,57 @@ Return binding is an **ordered** table; the first matching rule decides:
 * Every attempt is logged with reason, dwell, `Sec-Fetch-*`, referer host, UA, IP and
   `cf.country`/`cf.asn`. Denial pages never accuse and never reveal the destination.
 * Claims are rate-limited per IP+slug (40 / 10 min).
+
+### 8.1 Referer-less returns — why the default is now `allow`
+
+The 2026-12-02 Cloudflare log shows the whole failure:
+
+```
+13:49:58  GET /finish?t=…      302  (departure recorded)
+13:53:44  GET /finish2?s=…&t=…  200  sec-fetch-site: cross-site, sec-fetch-mode:
+                                    navigate, sec-fetch-dest: document, NO referer,
+                                    dwell 3m46s  ->  "Link needs one more step"
+```
+
+The visitor did everything right. The provider (arolinks.com) strips the `Referer` when
+it redirects back to `/finish2`, so the request arrives with no referer at all. Rule 7 is
+the only rule that can accept that shape, and in v1/v2 it required
+`RETURN_NO_REFERER=allow` while the code defaulted to `false` — so **every** legitimate
+return was refused, at the last step, after the user had already solved the CAPTCHA and
+the shortener.
+
+v3 changes the default to **allow** and makes the variable a plain switch:
+
+| `RETURN_NO_REFERER` | Referer-less `cross-site`/`same-site` + navigate/document + dwell |
+|---|---|
+| unset (default) | pass, `reason=refererless_allowed` |
+| `allow` / `true` / `1` / `yes` | pass |
+| `deny` / `false` / `0` / `no` | soft deny, `reason=refererless_not_allowed` |
+
+Every other guard is unchanged: header-less requests are still a hard deny, app-scheme or
+non-https referers burn the grant, `Sec-Fetch-Site: none` is an address-bar paste, a
+non-navigation is scripted, the dwell floor still applies, a known referer still passes,
+and redemption is still single-use and atomic.
+
+**The trade-off, stated plainly:** a referer-less navigation that waited the dwell floor
+is indistinguishable from a real provider return — and also from an app/webview click
+that a bypass tool drives through a real browser. `RETURN_NO_REFERER=deny` restores the
+old refusal for operators who prefer that, at the cost of breaking every real visitor on
+a provider that strips the Referer. `RETURN_POLICY=strict` also refuses these.
+
+**Deploy note:** this is a Worker change. Nothing in the bot affects it. Run
+`npx wrangler deploy` (or paste the new `worker/worker.js` in the dashboard) and confirm
+with `POST /api/status` → `"return_no_referer": "allow"`. The per-attempt `detail` in the
+D1 `logs` row now also records `return_no_referer=allow|deny`, so the deployed setting is
+visible next to every attempt.
+
+**The retry link.** `/finish2` denials used to build “Try again” from the **grant** slug
+(`s=`). Landing routes live in `links.slug`, so the button 404'd (log 13:53:53:
+`GET /MXCfwonK9ENurIzo -> 404`). `retryPage()` now resolves the public slug with
+`SELECT slug FROM links WHERE grant_slug = ?` and, when there is no row, renders the page
+without a button. Denials answer **403** so they are visible as failures in the
+Cloudflare log; “Link not found” stays 404, “Link expired” stays 410, the bare host page
+stays 200.
 
 ---
 
@@ -595,6 +660,42 @@ db.call_logs.deleteMany({ timestamp: { $lt: new Date(Date.now() - 90*864e5) } })
   UptimeRobot monitor from §4.5 keeps it warm; during a real platform outage or a
   deploy, requests fail until Render starts the instance again.
 
+### 9.1 Removing a site
+
+**In the bot (users):** 🌐 Sites → tap the site → **🗑️ Remove Site** (next to Back on the
+Developer API screen) → a confirm screen:
+
+```
+⚠️ Remove Arolinks (arolinks.com)?
+───────────────
+
+🔑 av_botz_9…h2J
+
+Its API key stops working immediately, and calls already logged stay in
+your history.
+This cannot be undone.          [✅ Yes, remove] [❌ Cancel]
+```
+
+Confirm deletes the `shorteners` document by `_id` **and** `user_id` (never the key
+alone), returns to the Sites list with `✅ <label> removed.` as the subtitle, and the key
+is dead on the next request: `POST /api/shorten` answers `401 invalid_key` and the
+compat route answers the family error. Call history is untouched. Cancelling reopens the
+same site view unchanged. Confirming twice is safe — the second tap finds no site and
+just returns to the list. Removing the last site lands on the normal empty screen with
+➕ Add Shortener.
+
+**From the admin chat (owner):**
+
+```
+/usersites <user_id>                 # find the key
+/removesite <user_id> <api_key>      # confirm screen, then delete
+/removeuser <user_id>                # deletes the user AND all their sites
+```
+
+`/removesite` is scoped to that user id; a key that belongs to someone else is refused as
+“SITE NOT FOUND” and nothing is deleted. The confirmation reports how many sites the user
+still has.
+
 **Kill switch.** Set the Worker's `RETURN_POLICY=strict` to refuse every referer-less
 return, or undeploy the Worker — every `/api/shorten` call then fails closed with 502
 rather than handing out an unprotected link.
@@ -610,18 +711,22 @@ Both suites run from the project root and need no network.
 python3 -m venv /tmp/avvenv
 /tmp/avvenv/bin/pip install python-telegram-bot==21.11.1 fastapi uvicorn motor \
     mongomock-motor pytest httpx cryptography
-/tmp/avvenv/bin/python -m pytest tests -q          # test_all.py + test_fixes.py
+/tmp/avvenv/bin/python -m pytest tests -q          # test_all + test_fixes + test_remove_site
 
 # Worker (Node 22+, real worker.js against node:sqlite)
 node --experimental-sqlite worker/test_worker.mjs
 ```
 
-Observed on 2026-12-01 (Python 3.12.3, Node v22.23.3, PTB 21.11.1, fastapi 0.165.0):
+Observed on 2026-12-02 (Python 3.12.3, Node v22.23.3, PTB 21.11.1, fastapi 0.165.0):
 
 ```
-python -m pytest tests -q          71 passed (43 test_all.py + 28 test_fixes.py)
-node --experimental-sqlite worker/test_worker.mjs   65/65 PASS, 0 FAIL
+python -m pytest tests -q          86 passed (43 test_all.py + 28 test_fixes.py
+                                             + 15 test_remove_site.py)
+node --experimental-sqlite worker/test_worker.mjs   84/84 PASS, 0 FAIL
 ```
+
+v3 added 15 Python tests (`tests/test_remove_site.py`) and 19 worker assertions
+(referer-less default + switch parsing + retry href + denial statuses + favicon).
 
 `tests/test_fixes.py` covers: compat success (JSON and bare-URL text), invalid key,
 bad URL, provider down, Worker down, the `GET /api/shorten` alias, POST unchanged,
@@ -642,11 +747,24 @@ admin dashboard/users/usersites/removesite/removeuser/stats, refusals for non-ow
 groups, `/health` 200 and 503, webhook secret + dispatch, every adapter failure mode,
 Worker client contract, and key encryption/masking/no-leak.
 
+`tests/test_remove_site.py` covers: the 🗑️ button and its own keyboard row, the confirm
+screen copy (label, domain, masked `av_botz_…` hint, full key never printed, warning,
+irreversible, call history kept), cancel changing nothing, confirm deleting exactly one
+site while other sites and `call_logs` survive, the key 401ing on `POST /api/shorten`
+and being refused by the compat route immediately after, the normal empty screen after
+the last site, double-tap idempotency, a group chat being refused, admin `/removesite`
+(user scoping + remaining-sites count + confirm-first), and `/removeuser` still
+cascading the user's shorteners.
+
 Worker suite covers: health, shared-secret auth on all three admin routes, grant/protect
 shapes, landing cookie/session, claim + Turnstile pass/fail, cookie/UA binding, `/finish`
 single use, legit Chrome return, pasted URL, headerless, app-scheme referer, dwell floor,
 referer-less allow/deny, strict policy, HMAC token tampering, two-strike burn, single-use
-replay, concurrent redemption (exactly one 302), unknown slug/grant, and status payload.
+replay, concurrent redemption (exactly one 302), unknown slug/grant, status payload,
+the v3 default (unset = allow) and the allow/deny value parsing, the dwell floor on the
+new default, the retry href resolving to the public landing slug (and that href answering
+200, not 404), denial pages answering 403 with “Link not found” still 404 and “Link
+expired” still 410, and `/favicon.ico` answering 204.
 
 ---
 
@@ -704,9 +822,12 @@ replay, concurrent redemption (exactly one 302), unknown slug/grant, and status 
 * **Dwell is a floor, not proof.** A patient attacker who opens the shortener elsewhere,
   waits out `MIN_DWELL_SECONDS`, then returns from a real page still looks identical to a
   real visitor. There is no provider-side proof that a completion was paid.
-* **Referer-less returns are a policy choice.** `RETURN_NO_REFERER=allow` keeps
-  in-app-browser visitors working but accepts any referer-less cross-site navigation that
-  also waited the floor; `strict` closes that door at the cost of some real users.
+* **Referer-less returns are a deliberate trade-off, now the default.** Most shortener
+  providers strip the `Referer` on the return redirect, so `RETURN_NO_REFERER` defaults to
+  `allow` (§8.1); without it every real visitor dies at the last step. The cost is that an
+  app/webview click driven through a real browser looks identical to a provider return.
+  `RETURN_NO_REFERER=deny` or `RETURN_POLICY=strict` closes that door at the cost of those
+  real users. The dwell floor is what keeps this from being a free bypass.
 * **Turnstile must be configured as a pair.** With `TURNSTILE_SECRET` set and
   `TURNSTILE_SITEKEY` missing, `/api/claim` answers `503 turnstile_misconfigured` on
   purpose (it never silently downgrades). `POST /api/status` reports
@@ -730,7 +851,7 @@ replay, concurrent redemption (exactly one 302), unknown slug/grant, and status 
 | AD bot logs `HTTP=405` on `/api/shorten` | that was v1; v2 answers `GET /api/shorten` and `GET /api/shorten/compat` |
 | Security screen says “unreachable” | Worker down/redeploying, or `CF_WORKER_URL` wrong |
 | Claim always fails with `captcha_failed` | Turnstile keys mismatched, or the widget domain does not include the Worker host |
-| Visitors stuck after the shortener | the provider must keep the Referer; if it strips it, set `RETURN_NO_REFERER=allow` and keep the dwell floor |
+| Visitors see “Link needs one more step” after the shortener | a `/finish2` denial. `SELECT reason, detail FROM logs WHERE kind LIKE 'finish2%' ORDER BY ts DESC` — `refererless_not_allowed` means `RETURN_NO_REFERER=deny` on an old deploy: redeploy v3 (default allow) or unset the var. `dwell_too_short` means `MIN_DWELL_SECONDS` is too high for the provider |
 | “Invalid API key” for a key that looks right | keys are case-sensitive; a single changed character is a different (invalid) key |
 
 ### Boot behaviour

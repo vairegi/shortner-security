@@ -333,6 +333,65 @@ async def sites_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     await edit(update, context, text, keyboard)
 
 
+async def remove_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Remove-Site flow: ``rm:ask:<key>`` -> confirm, ``rm:yes:<key>`` -> delete.
+
+    Deletion is scoped to (user_id, our_api_key) so one user can never remove
+    another user's site, and it is idempotent: confirming an already-removed key
+    just returns to the list instead of failing.
+    """
+    await _ack(update)
+    data = update.callback_query.data or ""
+    user_id = user_of(update).id
+
+    if not is_private(update):
+        await edit(update, context, ui.need_private_chat())
+        return
+
+    parts = data.split(":", 2)
+    if len(parts) != 3 or parts[0] != "rm" or parts[1] not in ("ask", "yes") or not parts[2]:
+        await edit(update, context, *ui.error_screen("bad remove callback"))
+        return
+
+    action, key = parts[1], parts[2]
+    try:
+        site = await db.get_shortener(user_id, key)
+
+        if action == "ask":
+            if site is None:
+                text, keyboard = ui.sites_list(
+                    await db.list_shorteners(user_id), "That site was already gone."
+                )
+            else:
+                text, keyboard = ui.remove_site_confirm(site)
+            await edit(update, context, text, keyboard)
+            return
+
+        # action == "yes" — a double-tap lands here after the first delete.
+        if site is None:
+            text, keyboard = ui.sites_list(
+                await db.list_shorteners(user_id), "That site was already gone."
+            )
+            await edit(update, context, text, keyboard)
+            return
+
+        label = site.get("shortener_name") or site.get("shortener_domain") or "Site"
+        site_id = site.get("_id")
+        if site_id is not None:
+            deleted = await db.delete_shortener_by_id(user_id, site_id)
+        else:  # defensive: a row without _id still only ever matches this user
+            deleted = await db.delete_shortener(user_id, key)
+        log.info("removed site %s for user %s (deleted=%s)", key[:8], user_id, deleted)
+        text, keyboard = ui.sites_list(await db.list_shorteners(user_id), f"✅ {label} removed.")
+        await edit(update, context, text, keyboard)
+    except Exception:  # noqa: BLE001 - the callback must always answer visibly
+        log.exception("remove-site callback failed for user %s", user_id)
+        try:
+            await edit(update, context, *ui.error_screen("remove site"))
+        except Exception:  # noqa: BLE001
+            log.warning("could not deliver the remove-site error screen")
+
+
 async def settings_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await _ack(update)
     user_id = user_of(update).id
